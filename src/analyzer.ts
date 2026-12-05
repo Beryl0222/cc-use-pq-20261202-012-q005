@@ -241,9 +241,13 @@ export class Analyzer {
   private readonly matcher: TermMatcher;
   private readonly catalog: Map<string, CatalogEntry>;
 
-  constructor(private readonly glossary: Glossary, catalog: CatalogEntry[]) {
+  constructor(readonly glossary: Glossary, catalog: CatalogEntry[]) {
     this.matcher = new TermMatcher(glossary);
     this.catalog = new Map(catalog.map(item => [item.id, item]));
+  }
+
+  get catalogEntries(): CatalogEntry[] {
+    return [...this.catalog.values()];
   }
 
   analyze(caption: Caption): AnalysisReport {

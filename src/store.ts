@@ -5,8 +5,8 @@ import {
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
-  type AuditEntry, type CaptionDocument, type State, type DraftRevision,
-  fail,
+  type AuditEntry, type CaptionDocument, type CaptionGroup, type State,
+  type DraftRevision, type GroupRevision, fail,
 } from './model.js';
 import { digest } from './signature.js';
 
@@ -32,11 +32,12 @@ export interface Mutation<T> {
   documentId: string;
   version: number;
   time: string;
+  kind?: 'document' | 'group';
 }
 
 function empty(): Journal {
   return {
-    state: { schemaVersion: 1, sequence: 0, documents: [] },
+    state: { schemaVersion: 1, sequence: 0, documents: [], groups: [] },
     events: [],
   };
 }
@@ -105,6 +106,97 @@ function assertDocument(doc: CaptionDocument): void {
   }
 }
 
+function assertGroupRevision(revision: GroupRevision, documentIds: Map<string, CaptionDocument>): void {
+  if (!revision || !isInteger(revision.version) || revision.version === 0 ||
+      !revision.report || typeof revision.report.fingerprint !== 'string' ||
+      !Array.isArray(revision.report.findings) || !Array.isArray(revision.members) ||
+      !Array.isArray(revision.decisions) || typeof revision.sourceDigest !== 'string') {
+    fail('CORRUPT_STATE', '保存的发布组版次结构无效');
+  }
+  if (revision.report.fingerprint !== digest({
+    sourceDigest: revision.report.sourceDigest,
+    sourceLanguage: revision.report.sourceLanguage,
+    glossaryVersion: revision.report.glossaryVersion,
+    members: revision.report.members,
+    findings: revision.report.findings,
+  })) {
+    fail('CORRUPT_STATE', '组级语义核验摘要与核验内容不一致');
+  }
+  const findingIds = new Set(revision.report.findings.map(finding => finding.id));
+  const decisions = new Set<string>();
+  for (const decision of revision.decisions) {
+    if (!findingIds.has(decision.findingId) || decisions.has(decision.findingId)) {
+      fail('CORRUPT_STATE', '组级复核记录未对应唯一问题');
+    }
+    const finding = revision.report.findings.find(item => item.id === decision.findingId);
+    if (finding && finding.severity === 'blocking') {
+      fail('CORRUPT_STATE', '组级阻断问题不能被人工接受');
+    }
+    decisions.add(decision.findingId);
+  }
+  for (const ref of revision.members) {
+    const doc = documentIds.get(ref.documentId);
+    if (!doc) {
+      fail('CORRUPT_STATE', '发布组成员引用了不存在的文案');
+    }
+    const versions = [...doc.history, doc.revision];
+    const memberRevision = versions.find(item => item.version === ref.version);
+    if (!memberRevision || memberRevision.report.fingerprint !== ref.reportFingerprint ||
+        thisSourceDigest(memberRevision) !== ref.sourceDigest) {
+      fail('CORRUPT_STATE', '发布组成员与文案历史版次不一致');
+    }
+  }
+}
+
+function thisSourceDigest(revision: DraftRevision): string {
+  return digest({
+    sourceLanguage: revision.caption.sourceLanguage,
+    sourceText: revision.caption.sourceText,
+  });
+}
+
+function assertGroup(group: CaptionGroup, documentIds: Map<string, CaptionDocument>): void {
+  if (!group || typeof group.id !== 'string' || !Array.isArray(group.history) ||
+      !Array.isArray(group.publications) ||
+      !['assembling', 'in-review', 'published'].includes(group.status) ||
+      !Array.isArray(group.languages) || !group.languages.length) {
+    fail('CORRUPT_STATE', '发布组记录结构无效');
+  }
+  const revisions = [...group.history, group.revision];
+  for (const [i, revision] of revisions.entries()) {
+    assertGroupRevision(revision, documentIds);
+    if (revision.version !== i + 1) {
+      fail('CORRUPT_STATE', '发布组版次不连续');
+    }
+  }
+  let previous = 0;
+  for (const publication of group.publications) {
+    if (publication.groupVersion <= previous || publication.groupId !== group.id ||
+        !Array.isArray(publication.entries) ||
+        publication.entries.length !== group.revision.members.length) {
+      fail('CORRUPT_STATE', '发布组快照结构无效');
+    }
+    const revision = revisions.find(item => item.version === publication.groupVersion);
+    if (!revision || publication.semanticFingerprint !== revision.report.fingerprint ||
+        publication.sourceDigest !== revision.sourceDigest) {
+      fail('CORRUPT_STATE', '发布组快照与组版次核验不一致');
+    }
+    const refs = new Map(revision.members.map(ref => [ref.documentId, ref]));
+    for (const entry of publication.entries) {
+      const ref = refs.get(entry.documentId);
+      if (!ref || entry.language !== ref.language
+        || entry.documentVersion !== ref.version
+        || entry.reportFingerprint !== ref.reportFingerprint) {
+        fail('CORRUPT_STATE', '发布组快照成员与组版次不一致');
+      }
+    }
+    previous = publication.groupVersion;
+  }
+  if (group.status === 'published' && previous !== group.revision.version) {
+    fail('CORRUPT_STATE', '发布组当前状态缺少对应快照');
+  }
+}
+
 function validate(journal: Journal): void {
   if (!journal || !journal.state || journal.state.schemaVersion !== 1 ||
       !Array.isArray(journal.state.documents) || !Array.isArray(journal.events) ||
@@ -112,17 +204,37 @@ function validate(journal: Journal): void {
     fail('CORRUPT_STATE', '持久化版本、序号或记录清单无效');
   }
   const ids = new Set<string>();
+  const documentIds = new Map<string, CaptionDocument>();
   for (const doc of journal.state.documents) {
     assertDocument(doc);
     if (ids.has(doc.id)) {
       fail('CORRUPT_STATE', '出现重复文案编号');
     }
     ids.add(doc.id);
+    documentIds.set(doc.id, doc);
+  }
+  const groupIds = new Set<string>();
+  const groupedDocuments = new Set<string>();
+  for (const group of journal.state.groups ?? []) {
+    assertGroup(group, documentIds);
+    if (groupIds.has(group.id)) {
+      fail('CORRUPT_STATE', '出现重复发布组编号');
+    }
+    groupIds.add(group.id);
+    for (const ref of group.revision.members) {
+      if (groupedDocuments.has(ref.documentId)) {
+        fail('CORRUPT_STATE', '同一文案同时属于多个发布组');
+      }
+      groupedDocuments.add(ref.documentId);
+    }
   }
   for (let i = 0; i < journal.events.length; i++) {
     const event = journal.events[i];
-    if (event.sequence !== i + 1 || !ids.has(event.documentId) || !isInteger(event.version)) {
-      fail('CORRUPT_STATE', '审计流水不连续或引用未知文案');
+    const known = event.kind === 'group'
+      ? groupIds.has(event.documentId)
+      : ids.has(event.documentId);
+    if (event.sequence !== i + 1 || !known || !isInteger(event.version)) {
+      fail('CORRUPT_STATE', '审计流水不连续或引用未知记录');
     }
   }
 }
@@ -274,6 +386,7 @@ export class Store {
         documentId: result.documentId,
         version: result.version,
         time: result.time,
+        kind: result.kind ?? 'document',
       });
       this.persist(journal);
       return structuredClone(result.output);

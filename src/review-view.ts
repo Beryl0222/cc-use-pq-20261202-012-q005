@@ -1,10 +1,12 @@
 import {
   type CaptionDocument, type AnalysisReport, type SegmentAnalysis,
   type Span, type Finding, type Quantity, type Publication,
-  contains, compareSpans, fail,
+  type CaptionGroup, type GroupRevision, type GroupFinding, type GroupPublication,
+  type Language, contains, compareSpans, fail,
 } from './model.js';
 import { excerpt } from './text.js';
 import { summarize } from './workflow.js';
+import { summarizeGroup } from './group-workflow.js';
 
 export interface Highlight extends Span {
   text: string;
@@ -243,6 +245,158 @@ export function exportPublications(rows: ExportRow[]): string {
   for (const row of rows) {
     if (!row.documentId || !row.text) {
       fail('INVALID_PUBLICATION', '发布记录缺少文案或编号');
+    }
+    content.push(keys.map(key => csvCell(row[key])).join(','));
+  }
+  return content.join('\r\n') + '\r\n';
+}
+
+export interface GroupFindingView {
+  finding: GroupFinding;
+  sourceQuotes: string[];
+  evidenceQuotes: string[];
+  decision: GroupRevision['decisions'][number] | null;
+}
+
+export interface GroupMemberView {
+  documentId: string;
+  language: Language;
+  documentVersion: number;
+  sourceDigest: string;
+  reportFingerprint: string;
+  status: CaptionDocument['status'];
+  blocking: number;
+  acceptedWarnings: number;
+  unresolvedWarnings: number;
+}
+
+function sourceTextOf(documents: Map<string, CaptionDocument>, documentId: string): string {
+  const doc = documents.get(documentId);
+  if (!doc) {
+    fail('UNKNOWN_DOCUMENT', '发布组成员文案不存在: ' + documentId);
+  }
+  return doc.revision.caption.sourceText;
+}
+
+function targetTextOf(documents: Map<string, CaptionDocument>, documentId: string): string {
+  const doc = documents.get(documentId);
+  if (!doc) {
+    fail('UNKNOWN_DOCUMENT', '发布组成员文案不存在: ' + documentId);
+  }
+  return doc.revision.caption.targetText;
+}
+
+export function groupView(group: CaptionGroup, documents: CaptionDocument[]) {
+  const index = new Map(documents.map(doc => [doc.id, doc]));
+  const revision = group.revision;
+  const sourceText = sourceTextOf(index, revision.members[0].documentId);
+  const findings: GroupFindingView[] = revision.report.findings.map(finding => {
+    const quotes = (spans: Span[], text: string) =>
+      [...spans].sort(compareSpans).map(span => excerpt(text, span));
+    return {
+      finding,
+      sourceQuotes: quotes(finding.source, sourceText),
+      evidenceQuotes: finding.evidence.length
+        ? quotes(finding.evidence, targetTextOf(index,
+            revision.members.find(ref => ref.language === finding.language)?.documentId
+            ?? revision.members[0].documentId))
+        : [],
+      decision: revision.decisions.find(item => item.findingId === finding.id) ?? null,
+    };
+  });
+  const members: GroupMemberView[] = revision.members.map(ref => {
+    const doc = index.get(ref.documentId);
+    if (!doc) {
+      fail('UNKNOWN_DOCUMENT', '发布组成员文案不存在: ' + ref.documentId);
+    }
+    const unresolved = new Set(summarize(doc.revision).resolutionRequired);
+    let blocking = 0;
+    let unresolvedWarnings = 0;
+    for (const finding of doc.revision.report.findings) {
+      if (!unresolved.has(finding.id)) {
+        continue;
+      }
+      if (finding.severity === 'blocking') {
+        blocking++;
+      } else {
+        unresolvedWarnings++;
+      }
+    }
+    return {
+      documentId: ref.documentId,
+      language: ref.language,
+      documentVersion: ref.version,
+      sourceDigest: ref.sourceDigest,
+      reportFingerprint: ref.reportFingerprint,
+      status: doc.status,
+      blocking,
+      acceptedWarnings: doc.revision.decisions.length,
+      unresolvedWarnings,
+    };
+  });
+  return {
+    groupId: group.id,
+    productId: group.productId,
+    groupVersion: revision.version,
+    status: group.status,
+    sourceLanguage: revision.sourceLanguage,
+    sourceDigest: revision.sourceDigest,
+    semanticFingerprint: revision.report.fingerprint,
+    glossaryVersion: revision.report.glossaryVersion,
+    members,
+    findings,
+    summary: summarizeGroup(revision),
+  };
+}
+
+export interface GroupExportRow {
+  productId: string;
+  groupId: string;
+  groupVersion: number;
+  language: string;
+  documentId: string;
+  documentVersion: number;
+  sourceDigest: string;
+  text: string;
+  publishedAt: string;
+}
+
+export function groupPublicationIndex(groups: CaptionGroup[],
+                                      productId?: string): GroupExportRow[] {
+  const rows: GroupExportRow[] = [];
+  for (const group of groups) {
+    const publication = group.publications.at(-1);
+    if (!publication || (productId && publication.productId !== productId)) {
+      continue;
+    }
+    for (const entry of publication.entries) {
+      rows.push({
+        productId: publication.productId,
+        groupId: group.id,
+        groupVersion: publication.groupVersion,
+        language: entry.language,
+        documentId: entry.documentId,
+        documentVersion: entry.documentVersion,
+        sourceDigest: publication.sourceDigest,
+        text: entry.text,
+        publishedAt: publication.publishedAt,
+      });
+    }
+  }
+  return rows.sort((a, b) => a.productId.localeCompare(b.productId)
+    || a.groupId.localeCompare(b.groupId)
+    || a.language.localeCompare(b.language));
+}
+
+export function exportGroupPublications(rows: GroupExportRow[]): string {
+  const keys: (keyof GroupExportRow)[] = [
+    'productId', 'groupId', 'groupVersion', 'language', 'documentId',
+    'documentVersion', 'sourceDigest', 'text', 'publishedAt',
+  ];
+  const content = [keys.join(',')];
+  for (const row of rows) {
+    if (!row.documentId || !row.groupId || !row.text) {
+      fail('INVALID_PUBLICATION', '组发布记录缺少文案或编号');
     }
     content.push(keys.map(key => csvCell(row[key])).join(','));
   }

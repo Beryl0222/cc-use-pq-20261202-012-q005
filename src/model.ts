@@ -176,10 +176,97 @@ export interface CaptionDocument {
   updatedAt: string;
 }
 
+export type GroupStatus = 'assembling' | 'in-review' | 'published';
+
+export type GroupIssueCode =
+  | 'group-ambiguous-term'
+  | 'group-missing-commitment'
+  | 'group-extra-commitment'
+  | 'group-quantity-conflict'
+  | 'group-quantity-missing'
+  | 'group-quantity-extra';
+
+export interface GroupFinding {
+  id: string;
+  code: GroupIssueCode;
+  severity: 'warning' | 'blocking';
+  message: string;
+  language: Language;
+  source: Span[];
+  evidence: Span[];
+  related: string[];
+}
+
+export interface GroupDecision {
+  findingId: string;
+  disposition: 'accepted';
+  reviewer: string;
+  reason: string;
+  at: string;
+}
+
+export interface GroupMemberRef {
+  documentId: string;
+  language: Language;
+  version: number;
+  sourceDigest: string;
+  reportFingerprint: string;
+}
+
+export interface GroupSemanticReport {
+  fingerprint: string;
+  sourceDigest: string;
+  sourceLanguage: Language;
+  glossaryVersion: string;
+  members: GroupMemberRef[];
+  findings: GroupFinding[];
+}
+
+export interface GroupRevision {
+  version: number;
+  sourceDigest: string;
+  sourceLanguage: Language;
+  members: GroupMemberRef[];
+  report: GroupSemanticReport;
+  decisions: GroupDecision[];
+  createdAt: string;
+}
+
+export interface GroupPublicationEntry {
+  documentId: string;
+  language: Language;
+  documentVersion: number;
+  reportFingerprint: string;
+  text: string;
+}
+
+export interface GroupPublication {
+  groupId: string;
+  groupVersion: number;
+  productId: string;
+  sourceDigest: string;
+  semanticFingerprint: string;
+  entries: GroupPublicationEntry[];
+  publishedAt: string;
+  reviewer: string;
+}
+
+export interface CaptionGroup {
+  id: string;
+  productId: string;
+  languages: Language[];
+  revision: GroupRevision;
+  history: GroupRevision[];
+  status: GroupStatus;
+  publications: GroupPublication[];
+  updatedAt: string;
+}
+
 export interface State {
   schemaVersion: 1;
   sequence: number;
   documents: CaptionDocument[];
+  groups?: CaptionGroup[];
 }
 
 export interface AuditEntry {
@@ -188,12 +275,14 @@ export interface AuditEntry {
   documentId: string;
   version: number;
   time: string;
+  kind?: 'document' | 'group';
 }
 
 export class DomainError extends Error {
   constructor(
     public readonly code: string,
     message: string,
+    public readonly detail?: unknown,
   ) {
     super(message);
     this.name = 'DomainError';
@@ -202,6 +291,10 @@ export class DomainError extends Error {
 
 export function fail(code: string, message: string): never {
   throw new DomainError(code, message);
+}
+
+export function failDetail(code: string, message: string, detail: unknown): never {
+  throw new DomainError(code, message, detail);
 }
 
 export function isLanguage(value: unknown): value is Language {
